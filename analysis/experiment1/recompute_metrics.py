@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recompute ReVisionLLM grounding metrics from the supplied MAD prediction logs.
 
-Artifact-based analysis: Source prediction files
+This is artifact analysis, not a fresh model inference run. Source prediction files
 are read-only. Metric definitions and Stage-2 frame filtering follow the repository's
 metric_retrieval_forward.py implementation, with Stage-2-100 selected explicitly.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 
@@ -36,8 +37,36 @@ def load_records(directory: Path) -> list[dict]:
                 if not isinstance(record, dict):
                     raise ValueError(f"Expected a JSON object in {path}:{line_number}")
                 records.append(record)
-    
     return records
+
+
+def stream_metrics(records: list[dict]) -> dict[str, float]:
+    """Mirror grounding_metrics_stream() in metric_retrieval_forward.py."""
+    if not records:
+        raise ValueError("Cannot compute metrics on an empty set of records")
+
+    ranked_ious = []
+    for record in records:
+        info = record["info"]
+        try:
+            scores = info["scores"]
+            order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+            query_ious = [info["iou"][i] for i in order]
+        except Exception:
+            query_ious = [info["iou"]]
+        ranked_ious.append(query_ious)
+
+    count = len(ranked_ious)
+    metrics = {"mIoU": sum(iou[0] for iou in ranked_ious if iou) / count * 100}
+    metrics.update({
+        f"R{rank}@{threshold}": sum(
+            any(iou > threshold for iou in query[:rank]) for query in ranked_ious
+        ) / count * 100
+        for threshold in RECALL_THRESHOLDS for rank in RECALL_RANKS
+    })
+    return metrics
+
+
 
 
 def main() -> None:
@@ -52,7 +81,7 @@ def main() -> None:
     stage2_100_dir = root / "checkpoints/mad_stage2_long_100/predictions"
     stage1_records = load_records(stage1_dir)
     stage2_records = load_records(stage2_100_dir)
-    
+
     report = [
         "# Experiment 1: artifact-based MAD metric recomputation",
         "",
@@ -70,7 +99,7 @@ def main() -> None:
         "- Source prediction logs were read-only. Full-precision values are in `recomputed_metrics.json`.",
         "",
     ]
-    
+
 
 if __name__ == "__main__":
     main()
