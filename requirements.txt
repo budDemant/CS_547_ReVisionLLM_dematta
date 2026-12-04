@@ -2,7 +2,7 @@ decord
 easydict
 einops
 gradio
-numpy
+numpy==1.26.4
 pandas>=2.0.3
 peft>=0.4.0
 Pillow
