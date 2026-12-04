@@ -1,0 +1,3 @@
+comparison_run,stage1_unique_ids,comparison_unique_ids,shared_ids,missing_vs_stage1,extra_vs_stage1,stage1_coverage
+mad_stage2_long_100,72044,72044,72044,0,0,100.00%
+mad_stage2_long_33,72044,72044,72044,0,0,100.00%
