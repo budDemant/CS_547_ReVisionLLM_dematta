@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recompute ReVisionLLM grounding metrics from the supplied MAD prediction logs.
 
-This is artifact analysis, not a fresh model inference run. Source prediction files
+Artificial anlaysis: Source prediction files
 are read-only. Metric definitions and Stage-2 frame filtering follow the repository's
 metric_retrieval_forward.py implementation, with Stage-2-100 selected explicitly.
 """
@@ -67,6 +67,18 @@ def stream_metrics(records: list[dict]) -> dict[str, float]:
     return metrics
 
 
+def filter_with_stage2_100(
+    grounding_records: list[dict], retrieval_records: list[dict],
+) -> tuple[list[dict], int]:
+    """Apply the repository's Stage-2 frame-window filter using Stage-2-100 only."""
+    retrieval_by_query = {record["query_id"]: record for record in retrieval_records}
+    filtered_records, missing, kept = [], 0, 0
+
+    
+
+
+def json_safe_metrics(metrics: dict[str, float]) -> dict[str, float | None]:
+    return {key: (value if math.isfinite(value) else None) for key, value in metrics.items()}
 
 
 def main() -> None:
@@ -81,7 +93,35 @@ def main() -> None:
     stage2_100_dir = root / "checkpoints/mad_stage2_long_100/predictions"
     stage1_records = load_records(stage1_dir)
     stage2_records = load_records(stage2_100_dir)
+    filtered_records, kept = filter_with_stage2_100(stage1_records, stage2_records)
+    stage1_metrics = json_safe_metrics(stream_metrics(stage1_records))
+    filtered_metrics = json_safe_metrics(stream_metrics(filtered_records))
 
+    result = {
+        "scope": "Artifact-based recomputation.",
+        "method": "Repository streaming metrics; Stage-2-100 filter only, buffer=0; duplicates and NaN values preserved.",
+        "records": {"stage1": len(stage1_records), "stage2_100": len(stage2_records), "candidates_kept": kept},
+        "stage1_dense": stage1_metrics,
+        "stage1_plus_stage2_100": filtered_metrics,
+        "thresholds": list(RECALL_THRESHOLDS),
+        "ranks": list(RECALL_RANKS),
+    }
+
+    output_path = args.output.resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    rows = [
+        "| IoU threshold | Metric | Stage-1 dense | Stage-1 + Stage-2-100 |",
+        "|---:|:---|---:|---:|",
+        f"| — | mIoU | {stage1_metrics['mIoU']:.2f} | {filtered_metrics['mIoU']:.2f} |",
+    ]
+    for threshold in RECALL_THRESHOLDS:
+        for rank in RECALL_RANKS:
+            name = f"R{rank}@{threshold}"
+            rows.append(
+                f"| {threshold:.1f} | R{rank} | {stage1_metrics[name]:.2f} | {filtered_metrics[name]:.2f} |"
+            )
     report = [
         "# Experiment 1: artifact-based MAD metric recomputation",
         "",
@@ -99,6 +139,13 @@ def main() -> None:
         "- Source prediction logs were read-only. Full-precision values are in `recomputed_metrics.json`.",
         "",
     ]
+    markdown_path = output_path.with_suffix(".md")
+    markdown_path.write_text("\n".join(report), encoding="utf-8")
+
+    print(f"Computed metrics for {len(stage1_records):,} Stage-1 and {len(filtered_records):,} filtered records.")
+    print(f"mIoU: {stage1_metrics['mIoU']:.2f}% -> {filtered_metrics['mIoU']:.2f}%")
+    print(f"R1@0.5: {stage1_metrics['R1@0.5']:.2f}% -> {filtered_metrics['R1@0.5']:.2f}%")
+    print(f"Results: {output_path} and {markdown_path}")
 
 
 if __name__ == "__main__":
