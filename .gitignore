@@ -2,6 +2,7 @@ log*
 
 #*.png
 *.json
+!recomputed_metrics.json
 *.diff
 *.jpg
 

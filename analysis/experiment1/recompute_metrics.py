@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recompute ReVisionLLM grounding metrics from the supplied MAD prediction logs.
 
-Artificial anlaysis: Source prediction files
+Artifact Analysis: Source prediction files
 are read-only. Metric definitions and Stage-2 frame filtering follow the repository's
 metric_retrieval_forward.py implementation, with Stage-2-100 selected explicitly.
 """
@@ -74,7 +74,40 @@ def filter_with_stage2_100(
     retrieval_by_query = {record["query_id"]: record for record in retrieval_records}
     filtered_records, missing, kept = [], 0, 0
 
-    
+    for original in grounding_records:
+        query_id = original["query_id"]
+        retrieval = retrieval_by_query.get(query_id)
+        if retrieval is None:
+            missing += 1
+            continue
+
+        # Work on a shallow copy and fresh info dict, never mutate loaded source records.
+        record = dict(original)
+        record["info"] = dict(original["info"])
+        answers = original["answer"]
+        candidate_indices = [i for i, answer in enumerate(answers)
+                             if answer not in ("Not Present", "From 249 to 249.")]
+        frame_indices: set[int] = set()
+        for window in retrieval["info"]["frames"].values():
+            frame_indices.update(range(max(0, int(0.4 * window[0])),
+                                       min(int(0.4 * window[1]), len(answers) - 1)))
+
+        present_indices = [index for index in candidate_indices if index in frame_indices]
+        if present_indices:
+            candidate_answers = [answers[index] for index in present_indices]
+            candidate_positions = [candidate_indices.index(index) for index in present_indices]
+            record["answer"] = candidate_answers
+            record["info"]["iou"] = [original["info"]["iou"][i] for i in candidate_positions]
+            record["info"]["scores"] = [original["info"]["scores"][i] for i in candidate_positions]
+            kept += 1
+
+        filtered_records.append(record)
+
+    if missing:
+        raise ValueError(
+            f"Stage-2-100 is missing {missing} Stage-1 records; refusing a partial comparison"
+        )
+    return filtered_records, kept
 
 
 def json_safe_metrics(metrics: dict[str, float]) -> dict[str, float | None]:
