@@ -7,6 +7,8 @@ This evaluates the supplied prediction logs.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import sys
 from pathlib import Path
@@ -28,9 +30,55 @@ def get_confidence(record: dict | None, source: str) -> float | None:
         float(value) for value in values
         if isinstance(value, (int, float)) and math.isfinite(value)
     ]
-    
     return sum(finite_values) / len(finite_values) if finite_values else None
 
+
+def split_by_video(records: list[dict], seed: int) -> tuple[set[str], set[str]]:
+    video_ids = set()
+    for record in records:
+        if "video_id" not in record:
+            raise ValueError("Prediction records must include video_id for a leakage-safe split")
+        video_ids.add(str(record["video_id"]))
+    if len(video_ids) < 2:
+        raise ValueError("At least two distinct videos are required for validation/test splitting")
+
+    ordered = sorted(
+        video_ids,
+        key=lambda video_id: hashlib.sha256(f"{seed}:{video_id}".encode()).hexdigest(),
+    )
+    split_index = max(1, min(len(ordered) - 1, len(ordered) // 2))
+    return set(ordered[:split_index]), set(ordered[split_index:])
+
+
+def filter_with_stage2(record: dict, retrieval: dict | None) -> dict:
+    if retrieval is None:
+        return record
+
+    answers = record["answer"]
+    candidate_indices = [
+        index for index, answer in enumerate(answers)
+        if answer not in ("Not Present", "From 249 to 249.")
+    ]
+    frame_indices = set()
+    for start, end in retrieval.get("info", {}).get("frames", {}).values():
+        frame_indices.update(
+            range(max(0, int(0.4 * start)), min(int(0.4 * end), len(answers) - 1))
+        )
+
+    present_indices = [index for index in candidate_indices if index in frame_indices]
+    if not present_indices:
+        return record
+
+    candidate_positions = [candidate_indices.index(index) for index in present_indices]
+    filtered = dict(record)
+    filtered["answer"] = [answers[index] for index in present_indices]
+    filtered["info"] = dict(record["info"])
+    filtered["info"]["iou"] = [record["info"]["iou"][index] for index in candidate_positions]
+    filtered["info"]["scores"] = [
+        record["info"]["scores"][index] for index in candidate_positions
+    ]
+    
+    return filtered
 
 def main() -> None:
     from analysis.experiment1.recompute_metrics import load_records
@@ -48,6 +96,31 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, default=Path(__file__).with_name("cascade_results.json"))
     args = parser.parse_args()
+
+    stage1_records = load_records(args.stage1_dir)
+    stage2_records = load_records(args.stage2_dir)
+    validation_videos, test_videos = split_by_video(stage1_records, args.seed)
+    retrieval_by_query = {record["query_id"]: record for record in stage2_records}
+    validation = [
+        record for record in stage1_records
+        if str(record["video_id"]) in validation_videos
+    ]
+    test = [record for record in stage1_records if str(record["video_id"]) in test_videos]
+
+    validation_confidences = {
+        confidence
+        for record in validation
+        if (confidence := get_confidence(
+            retrieval_by_query.get(record["query_id"]), args.confidence_source
+        )) is not None
+    }
+    if not validation_confidences:
+        raise ValueError(f"No usable {args.confidence_source} values in validation predictions")
+    thresholds = sorted(validation_confidences)
+    thresholds.append(math.nextafter(thresholds[-1], math.inf))
+
+    best_threshold = None
+    best_validation_metrics = None
 
 
 if __name__ == "__main__":
