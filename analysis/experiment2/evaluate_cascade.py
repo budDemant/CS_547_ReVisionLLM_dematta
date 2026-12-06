@@ -30,6 +30,7 @@ def get_confidence(record: dict | None, source: str) -> float | None:
         float(value) for value in values
         if isinstance(value, (int, float)) and math.isfinite(value)
     ]
+    
     return sum(finite_values) / len(finite_values) if finite_values else None
 
 
@@ -47,6 +48,7 @@ def split_by_video(records: list[dict], seed: int) -> tuple[set[str], set[str]]:
         key=lambda video_id: hashlib.sha256(f"{seed}:{video_id}".encode()).hexdigest(),
     )
     split_index = max(1, min(len(ordered) - 1, len(ordered) // 2))
+    
     return set(ordered[:split_index]), set(ordered[split_index:])
 
 
@@ -79,6 +81,26 @@ def filter_with_stage2(record: dict, retrieval: dict | None) -> dict:
     ]
     
     return filtered
+
+def apply_policy(
+    records: list[dict],
+    retrieval_by_query: dict,
+    confidence_source: str,
+    threshold: float | None,
+) -> tuple[list[dict], int]:
+    output = []
+    trusted = 0
+    for record in records:
+        retrieval = retrieval_by_query.get(record["query_id"])
+        confidence = get_confidence(retrieval, confidence_source)
+        if threshold is None:
+            output.append(filter_with_stage2(record, retrieval))
+        elif confidence is not None and confidence >= threshold:
+            trusted += 1
+            output.append(filter_with_stage2(record, retrieval))
+        else:
+            output.append(record)
+    return output, trusted
 
 def main() -> None:
     from analysis.experiment1.recompute_metrics import load_records
