@@ -105,35 +105,97 @@ def apply_policy(
     return output, trusted
 
 
+def metric_contributions(record: dict) -> dict[str, float]:
+    info = record["info"]
+    ious = info["iou"]
+    scores = info.get("scores", [])
+    if isinstance(ious, list):
+        if scores and len(scores) == len(ious):
+            order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
+            ranked_ious = [ious[index] for index in order]
+        else:
+            ranked_ious = ious
+    else:
+        ranked_ious = [ious]
+
+    metrics = {"mIoU": ranked_ious[0] if ranked_ious else 0.0}
+    for threshold in RECALL_THRESHOLDS:
+        for rank in RECALL_RANKS:
+            metrics[f"R{rank}@{threshold}"] = float(
+                any(iou > threshold for iou in ranked_ious[:rank])
+            )
+    return metrics
+
+
+def metrics_from_sums(sums: dict[str, float], count: int) -> dict[str, float]:
+    return {name: value / count * 100 for name, value in sums.items()}
+
+
 def grounding_metrics(records: list[dict]) -> dict[str, float]:
     if not records:
         raise ValueError("Cannot calculate metrics for an empty split")
 
-    ranked_ious = []
+    sums = {name: 0.0 for name in metric_contributions(records[0])}
     for record in records:
-        info = record["info"]
-        ious = info["iou"]
-        scores = info.get("scores", [])
-        if isinstance(ious, list):
-            if scores and len(scores) == len(ious):
-                order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
-                ranked_ious.append([ious[index] for index in order])
-            else:
-                ranked_ious.append(ious)
-        else:
-            ranked_ious.append([ious])
+        for name, value in metric_contributions(record).items():
+            sums[name] += value
+    return metrics_from_sums(sums, len(records))
 
-    count = len(ranked_ious)
-    result = {
-        "mIoU": sum(values[0] for values in ranked_ious if values) / count * 100,
-    }
-    for threshold in RECALL_THRESHOLDS:
-        for rank in RECALL_RANKS:
-            result[f"R{rank}@{threshold}"] = sum(
-                any(iou > threshold for iou in values[:rank]) for values in ranked_ious
-            ) / count * 100
-            
-    return result
+
+def select_threshold(
+    records: list[dict],
+    retrieval_by_query: dict,
+    confidence_source: str,
+) -> tuple[float, dict[str, float]]:
+    if not records:
+        raise ValueError("Cannot tune a threshold on an empty validation split")
+
+    metric_names = list(metric_contributions(records[0]))
+    baseline_sums = {name: 0.0 for name in metric_names}
+    changes = []
+    for record in records:
+        baseline = metric_contributions(record)
+        for name in metric_names:
+            baseline_sums[name] += baseline[name]
+
+        retrieval = retrieval_by_query.get(record["query_id"])
+        confidence = get_confidence(retrieval, confidence_source)
+        if confidence is None:
+            continue
+
+        filtered = filter_with_stage2(record, retrieval)
+        filtered_metrics = metric_contributions(filtered)
+        deltas = tuple(filtered_metrics[name] - baseline[name] for name in metric_names)
+        changes.append((confidence, deltas))
+
+    if not changes:
+        raise ValueError(f"No usable {confidence_source} values in validation predictions")
+
+    changes.sort(key=lambda item: item[0], reverse=True)
+    best_threshold = math.nextafter(changes[0][0], math.inf)
+    best_metrics = metrics_from_sums(baseline_sums, len(records))
+    running_sums = baseline_sums.copy()
+    index = 0
+
+    while index < len(changes):
+        threshold = changes[index][0]
+        while index < len(changes) and changes[index][0] == threshold:
+            for name, delta in zip(metric_names, changes[index][1]):
+                running_sums[name] += delta
+            index += 1
+
+        metrics = metrics_from_sums(running_sums, len(records))
+        if (
+            metrics["mIoU"] > best_metrics["mIoU"]
+            or (
+                metrics["mIoU"] == best_metrics["mIoU"]
+                and threshold > best_threshold
+            )
+        ):
+            best_threshold = threshold
+            best_metrics = metrics
+
+    return best_threshold, best_metrics
 
 
 def main() -> None:
@@ -163,36 +225,50 @@ def main() -> None:
     ]
     test = [record for record in stage1_records if str(record["video_id"]) in test_videos]
 
-    validation_confidences = {
-        confidence
-        for record in validation
-        if (confidence := get_confidence(
-            retrieval_by_query.get(record["query_id"]), args.confidence_source
-        )) is not None
+    best_threshold, best_validation_metrics = select_threshold(
+        validation, retrieval_by_query, args.confidence_source
+    )
+    stage1_test_metrics = grounding_metrics(test)
+    hard_filter_test, _ = apply_policy(test, retrieval_by_query, args.confidence_source, None)
+    hard_filter_test_metrics = grounding_metrics(hard_filter_test)
+    cascade_test, trusted_test = apply_policy(
+        test, retrieval_by_query, args.confidence_source, best_threshold
+    )
+    cascade_test_metrics = grounding_metrics(cascade_test)
+    result = {
+        "scope": "Offline confidence-policy evaluation on author-provided predictions.",
+        "split": {
+            "method": "Deterministic 50/50 split by video_id using SHA-256 ordering.",
+            "seed": args.seed,
+            "validation_videos": len(validation_videos),
+            "test_videos": len(test_videos),
+            "validation_queries": len(validation),
+            "test_queries": len(test),
+        },
+        "confidence_source": args.confidence_source,
+        "selected_threshold": best_threshold,
+        "validation_cascade_metrics": best_validation_metrics,
+        "test_metrics": {
+            "stage1": stage1_test_metrics,
+            "hard_stage2_filter": hard_filter_test_metrics,
+            "confidence_cascade": cascade_test_metrics,
+        },
+        "test_cascade": {
+            "trusted_queries": trusted_test,
+            "total_queries": len(test),
+            "trusted_fraction": trusted_test / len(test),
+        },
     }
-    if not validation_confidences:
-        raise ValueError(f"No usable {args.confidence_source} values in validation predictions")
-    thresholds = sorted(validation_confidences)
-    thresholds.append(math.nextafter(thresholds[-1], math.inf))
 
-    best_threshold = None
-    best_validation_metrics = None
-    for threshold in thresholds:
-        candidates, _ = apply_policy(
-            validation, retrieval_by_query, args.confidence_source, threshold
-        )
-        metrics = grounding_metrics(candidates)
-        if (
-            best_validation_metrics is None
-            or metrics["mIoU"] > best_validation_metrics["mIoU"]
-            or (
-                metrics["mIoU"] == best_validation_metrics["mIoU"]
-                and threshold > best_threshold
-            )
-        ):
-            best_threshold = threshold
-            best_validation_metrics = metrics
-
+    output = args.output.resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(f"Validation-selected threshold: {best_threshold:.8g}")
+    print(f"Test mIoU - Stage-1: {stage1_test_metrics['mIoU']:.2f}%")
+    print(f"Test mIoU - hard Stage-2: {hard_filter_test_metrics['mIoU']:.2f}%")
+    print(f"Test mIoU - cascade: {cascade_test_metrics['mIoU']:.2f}%")
+    print(f"Test queries trusting Stage-2: {trusted_test}/{len(test)}")
+    print(f"Results: {output}")
 
 
 
