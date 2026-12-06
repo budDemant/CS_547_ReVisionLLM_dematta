@@ -82,6 +82,7 @@ def filter_with_stage2(record: dict, retrieval: dict | None) -> dict:
     
     return filtered
 
+
 def apply_policy(
     records: list[dict],
     retrieval_by_query: dict,
@@ -100,7 +101,40 @@ def apply_policy(
             output.append(filter_with_stage2(record, retrieval))
         else:
             output.append(record)
+            
     return output, trusted
+
+
+def grounding_metrics(records: list[dict]) -> dict[str, float]:
+    if not records:
+        raise ValueError("Cannot calculate metrics for an empty split")
+
+    ranked_ious = []
+    for record in records:
+        info = record["info"]
+        ious = info["iou"]
+        scores = info.get("scores", [])
+        if isinstance(ious, list):
+            if scores and len(scores) == len(ious):
+                order = sorted(range(len(scores)), key=lambda index: scores[index], reverse=True)
+                ranked_ious.append([ious[index] for index in order])
+            else:
+                ranked_ious.append(ious)
+        else:
+            ranked_ious.append([ious])
+
+    count = len(ranked_ious)
+    result = {
+        "mIoU": sum(values[0] for values in ranked_ious if values) / count * 100,
+    }
+    for threshold in RECALL_THRESHOLDS:
+        for rank in RECALL_RANKS:
+            result[f"R{rank}@{threshold}"] = sum(
+                any(iou > threshold for iou in values[:rank]) for values in ranked_ious
+            ) / count * 100
+            
+    return result
+
 
 def main() -> None:
     from analysis.experiment1.recompute_metrics import load_records
@@ -143,6 +177,23 @@ def main() -> None:
 
     best_threshold = None
     best_validation_metrics = None
+    for threshold in thresholds:
+        candidates, _ = apply_policy(
+            validation, retrieval_by_query, args.confidence_source, threshold
+        )
+        metrics = grounding_metrics(candidates)
+        if (
+            best_validation_metrics is None
+            or metrics["mIoU"] > best_validation_metrics["mIoU"]
+            or (
+                metrics["mIoU"] == best_validation_metrics["mIoU"]
+                and threshold > best_threshold
+            )
+        ):
+            best_threshold = threshold
+            best_validation_metrics = metrics
+
+
 
 
 if __name__ == "__main__":
