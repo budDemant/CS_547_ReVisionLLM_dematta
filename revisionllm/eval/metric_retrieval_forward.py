@@ -79,6 +79,35 @@ def load_predictions(path):
     return logs
 
 
+def get_stage2_confidence(retrieval_record, source='mean_entropy'):
+    """Return the mean logged confidence score, or None when unavailable."""
+    if retrieval_record is None:
+        
+        return None
+
+    info = retrieval_record.get('info', {})
+    values = info.get(source, [])
+    if not isinstance(values, (list, tuple, np.ndarray)):
+        return None
+
+    finite_values = [float(value) for value in values
+                     if isinstance(value, (int, float, np.integer, np.floating))
+                     and np.isfinite(value)]
+    if not finite_values:
+        return None
+
+    return float(np.mean(finite_values))
+
+
+def should_apply_stage2(retrieval_record, threshold, source='mean_entropy'):
+    """Apply Stage-2 when confidence meets the threshold; missing scores fall back."""
+    if threshold is None:
+        return True
+    confidence = get_stage2_confidence(retrieval_record, source)
+    
+    return confidence is not None and confidence >= threshold
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--grounding_path", type=str, default='checkpoints/stage1_dense')
@@ -90,6 +119,11 @@ if __name__ == "__main__":
     parser.add_argument("--distributed_grounding", type=int, default=16)
     parser.add_argument("--distributed_retrieval", type=int, default=16)
     parser.add_argument("--single", type=bool, default=True)
+    parser.add_argument("--confidence_threshold", type=float, default=None,
+                        help="Minimum mean logged Stage-2 confidence score; omit to disable the cascade.")
+    parser.add_argument("--confidence_source", type=str, default='mean_entropy',
+                        choices=['mean_entropy', 'score_cos'],
+                        help="Stage-2 field used to estimate confidence.")
 
     args = parser.parse_args()
 
@@ -109,12 +143,21 @@ if __name__ == "__main__":
         grunding_dict = []
         total = []
         selected = []
+        confidence_fallbacks = 0
         for gl in grounding_logs:
             # total.append(len(gl['answer']))
-            if gl['query_id'] in retrieval_dict:
-                rl = retrieval_dict[gl['query_id']]
-                if args.retrieval_path2 is not None:
-                    rl2 = retrieval_dict2[gl['query_id']]
+            rl = retrieval_dict.get(gl['query_id'])
+            if not should_apply_stage2(rl, args.confidence_threshold, args.confidence_source):
+                total.append(len(gl['answer']))
+                selected.append(len(gl['answer']))
+                grunding_dict.append(gl)
+                confidence_fallbacks += 1
+                continue
+            if rl is None:
+                continue
+
+            if args.retrieval_path2 is not None:
+                rl2 = retrieval_dict2[gl['query_id']]
                 frames = []
                 clip_frames = {}
                 # buffer=1
@@ -184,6 +227,8 @@ if __name__ == "__main__":
 
         print(args.grounding_path)
         print(sum(selected)/sum(total))
+        if args.confidence_threshold is not None:
+            print(f"Threshold fallbacks: {confidence_fallbacks}/{len(grounding_logs)}")
         if args.task in ['captioning', 'all']:
             print("====================== Captioning =====================")
             print_metrics(captioning_metrics(logs, args.data_path))

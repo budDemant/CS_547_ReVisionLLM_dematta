@@ -3,6 +3,7 @@ log*
 #*.png
 *.json
 !recomputed_metrics.json
+!cascade_results.json
 *.diff
 *.jpg
 
