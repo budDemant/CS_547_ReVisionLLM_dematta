@@ -79,6 +79,27 @@ def load_predictions(path):
     return logs
 
 
+def get_stage2_confidence(retrieval_record, source='mean_entropy'):
+    """Return a 0-to-1 confidence estimate for a Stage-2 record.
+    """
+    info = retrieval_record.get('info', {})
+    values = info.get(source, [])
+    if not isinstance(values, (list, tuple, np.ndarray)):
+        return None
+
+    finite_values = [float(value) for value in values
+                     if isinstance(value, (int, float, np.integer, np.floating))
+                     and np.isfinite(value)]
+    if not finite_values:
+        return None
+
+    confidence = 1.0 - float(np.mean(finite_values))
+    if source != 'mean_entropy':
+        confidence = float(np.mean(finite_values))
+        
+    return float(np.clip(confidence, 0.0, 1.0))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--grounding_path", type=str, default='checkpoints/stage1_dense')
@@ -90,6 +111,11 @@ if __name__ == "__main__":
     parser.add_argument("--distributed_grounding", type=int, default=16)
     parser.add_argument("--distributed_retrieval", type=int, default=16)
     parser.add_argument("--single", type=bool, default=True)
+    parser.add_argument("--confidence_threshold", type=float, default=None,
+                        help="Stage-2 confidence threshold for the cascade.")
+    parser.add_argument("--confidence_source", type=str, default='mean_entropy',
+                        choices=['mean_entropy', 'score_cos'],
+                        help="Stage-2 field used to estimate confidence.")
 
     args = parser.parse_args()
 
